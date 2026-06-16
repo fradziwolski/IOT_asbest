@@ -1,0 +1,36 @@
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BME280.h>
+
+Adafruit_BME280 bme;
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial) delay(10);
+
+  Wire.begin(); // używa domyślnych pinów SDA/SCL płytki
+
+  bool ok = bme.begin(0x76); // najczęściej 0x76; jak nie działa -> 0x77
+  if (!ok) {
+    Serial.println("BME280 not found at 0x76. Trying 0x77...");
+    ok = bme.begin(0x77);
+  }
+  if (!ok) {
+    Serial.println("ERROR: BME280 not detected. Check wiring/power.");
+    while (1) delay(1000);
+  }
+
+  Serial.println("BME280 OK");
+}
+
+void loop() {
+  Serial.print("T = ");
+  Serial.print(bme.readTemperature());
+  Serial.print(" *C | RH = ");
+  Serial.print(bme.readHumidity());
+  Serial.print(" % | P = ");
+  Serial.print(bme.readPressure() / 100.0F);
+  Serial.println(" hPa");
+
+  delay(1000);
+}

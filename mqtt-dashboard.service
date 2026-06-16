@@ -1,0 +1,16 @@
+[Unit]
+Description=MQTT Room Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/projects/asbest
+Environment="PATH=/home/pi/projects/asbest/venv/bin"
+ExecStart=/home/pi/projects/asbest/venv/bin/python /home/pi/projects/asbest/mqtt_dashboard.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

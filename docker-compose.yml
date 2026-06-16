@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  mqtt-broker:
+    image: eclipse-mosquitto:latest
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - mosquitto-data:/mosquitto/data
+      - mosquitto-logs:/mosquitto/log
+    networks:
+      - iot-network
+
+  dashboard:
+    build: .
+    ports:
+      - "5000:5000"
+    environment:
+      MQTT_BROKER: mqtt-broker
+      MQTT_PORT: 1883
+    depends_on:
+      - mqtt-broker
+    volumes:
+      - ./sensor_data.db:/app/sensor_data.db
+    networks:
+      - iot-network
+    restart: unless-stopped
+
+volumes:
+  mosquitto-data:
+  mosquitto-logs:
+
+networks:
+  iot-network:
+    driver: bridge

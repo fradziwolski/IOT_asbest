@@ -1,0 +1,406 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <Adafruit_BME280.h>
+#include <driver/i2s.h>
+#include <math.h>
+
+// ===========================
+// PINY (Twoje podpięcie)
+// ===========================
+#define PIN_BME_SDA   D4
+#define PIN_BME_SCL   D5
+
+#define PIN_I2S_BCLK  D3   // BCLK
+#define PIN_I2S_DOUT  D2   // DOUT (data from mic)
+#define PIN_I2S_LRCLK D1   // LRCLK/WS
+#define PIN_MIC_SEL   D0   // SEL
+
+#define PIN_PIR       D6
+#define PIN_LIMIT1    D9
+#define PIN_LIMIT2    D10
+
+// ===========================
+// WIFI (RPi hotspot)
+// ===========================
+const char* WIFI_SSID = "ASBEST_NET";
+const char* WIFI_PASS = "asbest123";
+
+// MQTT broker na RPi (hotspot ma adres 10.42.0.1)
+const char* MQTT_HOST = "10.42.0.1";
+const uint16_t MQTT_PORT = 1883;
+
+// jeśli nie używasz loginu/hasła w mosquitto -> zostaw nullptr
+const char* MQTT_USER = nullptr;
+const char* MQTT_PASS = nullptr;
+
+// ===========================
+// MQTT TOPIKI
+// ===========================
+const char* DEVICE_ID   = "xiao_s3_room1";
+const char* TOPIC_BME   = "asbest/room1/bme";
+const char* TOPIC_IO    = "asbest/room1/io";
+const char* TOPIC_AUDIO = "asbest/room1/audio";
+const char* TOPIC_ALL   = "asbest/room1/all";
+const char* TOPIC_STATUS= "asbest/room1/status";
+const char* TOPIC_HELLO = "asbest/room1/hello";
+
+// ===========================
+// OKRESY
+// ===========================
+const uint32_t PUB_BME_MS    = 2000;
+const uint32_t PUB_IO_MS     = 200;
+const uint32_t PUB_AUDIO_MS  = 1000;
+const uint32_t PUB_ALL_MS    = 2000;
+
+const uint32_t SERIAL_STATUS_MS = 5000;  // co 5 sekund
+
+// ===========================
+// OBIEKTY
+// ===========================
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+Adafruit_BME280 bme;
+
+// ===========================
+// I2S
+// ===========================
+static const i2s_port_t I2S_PORT = I2S_NUM_0;
+static const int I2S_SAMPLES = 1024;
+int32_t i2sBuffer[I2S_SAMPLES];
+
+// ===========================
+// STAN
+// ===========================
+struct {
+  float tempC = NAN, humRH = NAN, presshPa = NAN;
+  int pir = 0;
+  int limit1 = 0, limit2 = 0; // 1 = wciśnięta (zwarte do GND), 0 = puszczona
+  float rms = NAN, dbfs = NAN;
+  bool micOk = false;
+  bool bmeOk = false;
+  uint32_t seq = 0;
+} data;
+
+uint32_t tBme=0, tIo=0, tAudio=0, tAll=0, tSerial=0;
+
+// ===========================
+// HELPERS
+// ===========================
+String ipToString(IPAddress ip) {
+  return String(ip[0]) + "." + String(ip[1]) + "." + String(ip[2]) + "." + String(ip[3]);
+}
+
+void logLine(const char* msg) {
+  Serial.println(msg);
+  Serial.flush();
+}
+
+void mqttPublish(const char* topic, const String& payload, bool retain=false) {
+  mqtt.publish(topic, payload.c_str(), retain);
+}
+
+// ===========================
+// WIFI / MQTT CONNECT
+// ===========================
+void connectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  logLine("[WIFI] Connecting...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WIFI] OK  IP=%s  RSSI=%d dBm\n", ipToString(WiFi.localIP()).c_str(), WiFi.RSSI());
+  } else {
+    logLine("[WIFI] FAILED (timeout)");
+  }
+}
+
+void connectMQTT() {
+  if (mqtt.connected()) return;
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+
+  logLine("[MQTT] Connecting...");
+  while (!mqtt.connected()) {
+    String clientId = String(DEVICE_ID) + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+
+    bool ok;
+    if (MQTT_USER && MQTT_PASS) {
+      ok = mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS, TOPIC_STATUS, 1, true, "offline");
+    } else {
+      ok = mqtt.connect(clientId.c_str(), TOPIC_STATUS, 1, true, "offline");
+    }
+
+    if (ok) {
+      logLine("[MQTT] OK");
+      mqttPublish(TOPIC_STATUS, "online", true);
+
+      String hello = String("{\"device\":\"") + DEVICE_ID + "\",\"ip\":\"" + ipToString(WiFi.localIP()) + "\"}";
+      mqttPublish(TOPIC_HELLO, hello, false);
+      break;
+    } else {
+      Serial.printf("[MQTT] FAIL rc=%d, retry...\n", mqtt.state());
+      delay(1000);
+    }
+  }
+}
+
+// ===========================
+// INIT CZUJNIKÓW
+// ===========================
+bool initBME() {
+  Wire.begin(PIN_BME_SDA, PIN_BME_SCL);
+  Wire.setClock(100000);
+
+  // 0x76 / 0x77
+  if (bme.begin(0x76)) return true;
+  if (bme.begin(0x77)) return true;
+  return false;
+}
+
+void initIO() {
+  pinMode(PIN_PIR, INPUT);
+
+  // krańcówki: INPUT_PULLUP => wciśnięta (zwarte do GND) = LOW
+  pinMode(PIN_LIMIT1, INPUT_PULLUP);
+  pinMode(PIN_LIMIT2, INPUT_PULLUP);
+
+  pinMode(PIN_MIC_SEL, OUTPUT);
+  digitalWrite(PIN_MIC_SEL, LOW); // spróbuj HIGH jeśli kanał/SEL inaczej
+}
+
+void initI2S() {
+  i2s_config_t i2s_config = {};
+  i2s_config.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+  i2s_config.sample_rate = 16000;
+  i2s_config.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
+  i2s_config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  i2s_config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  i2s_config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  i2s_config.dma_buf_count = 6;
+  i2s_config.dma_buf_len = 256;
+  i2s_config.use_apll = false;
+  i2s_config.tx_desc_auto_clear = false;
+  i2s_config.fixed_mclk = 0;
+
+  i2s_pin_config_t pin_config = {};
+  pin_config.bck_io_num = PIN_I2S_BCLK;
+  pin_config.ws_io_num = PIN_I2S_LRCLK;
+  pin_config.data_out_num = I2S_PIN_NO_CHANGE;
+  pin_config.data_in_num = PIN_I2S_DOUT;
+
+  // usuń ewentualnie poprzedni driver (dla bezpieczeństwa)
+  i2s_driver_uninstall(I2S_PORT);
+
+  i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL);
+  i2s_set_pin(I2S_PORT, &pin_config);
+  i2s_zero_dma_buffer(I2S_PORT);
+}
+
+// ===========================
+// ODCZYTY
+// ===========================
+void readBME() {
+  if (!data.bmeOk) return;
+  data.tempC = bme.readTemperature();
+  data.humRH = bme.readHumidity();
+  data.presshPa = bme.readPressure() / 100.0f;
+}
+
+void readIO() {
+  data.pir = digitalRead(PIN_PIR) ? 1 : 0;
+  data.limit1 = (digitalRead(PIN_LIMIT1) == LOW) ? 1 : 0;
+  data.limit2 = (digitalRead(PIN_LIMIT2) == LOW) ? 1 : 0;
+}
+
+void readAudioRMS() {
+  data.micOk = false;
+
+  size_t bytesRead = 0;
+  esp_err_t err = i2s_read(I2S_PORT, (void*)i2sBuffer, sizeof(i2sBuffer), &bytesRead, pdMS_TO_TICKS(50));
+  if (err != ESP_OK || bytesRead == 0) {
+    data.rms = NAN;
+    data.dbfs = NAN;
+    return;
+  }
+
+  int samples = bytesRead / sizeof(int32_t);
+  if (samples <= 0) {
+    data.rms = NAN;
+    data.dbfs = NAN;
+    return;
+  }
+
+  double sumSq = 0.0;
+  for (int i = 0; i < samples; i++) {
+    int32_t v = i2sBuffer[i];
+    int32_t s = v >> 8; // “przybliżone” 24-bit signed
+
+    if (s >  8388607) s =  8388607;
+    if (s < -8388608) s = -8388608;
+
+    double fs = (double)s / 8388608.0; // [-1,1)
+    sumSq += fs * fs;
+  }
+
+  double rms = sqrt(sumSq / (double)samples);
+  double dbfs = (rms > 1e-9) ? (20.0 * log10(rms)) : -120.0;
+
+  data.rms = (float)rms;
+  data.dbfs = (float)dbfs;
+  data.micOk = true;
+}
+
+// ===========================
+// JSON
+// ===========================
+String jsonBME() {
+  return String("{\"device\":\"") + DEVICE_ID + "\",\"seq\":" + data.seq +
+         ",\"temp_c\":" + String(data.tempC, 2) +
+         ",\"hum_rh\":" + String(data.humRH, 2) +
+         ",\"press_hpa\":" + String(data.presshPa, 2) + "}";
+}
+
+String jsonIO() {
+  return String("{\"device\":\"") + DEVICE_ID + "\",\"seq\":" + data.seq +
+         ",\"pir\":" + data.pir +
+         ",\"limit1\":" + data.limit1 +
+         ",\"limit2\":" + data.limit2 + "}";
+}
+
+String jsonAudio() {
+  return String("{\"device\":\"") + DEVICE_ID + "\",\"seq\":" + data.seq +
+         ",\"rms\":" + String(data.rms, 6) +
+         ",\"dbfs\":" + String(data.dbfs, 2) +
+         ",\"ok\":" + String(data.micOk ? 1 : 0) + "}";
+}
+
+String jsonAll() {
+  String s = "{";
+  s += "\"device\":\"" + String(DEVICE_ID) + "\",";
+  s += "\"seq\":" + String(data.seq) + ",";
+  s += "\"ip\":\"" + ipToString(WiFi.localIP()) + "\",";
+  s += "\"wifi_rssi\":" + String(WiFi.RSSI()) + ",";
+  s += "\"bme\":{\"ok\":" + String(data.bmeOk ? 1 : 0) + ",\"temp_c\":" + String(data.tempC, 2) + ",\"hum_rh\":" + String(data.humRH, 2) + ",\"press_hpa\":" + String(data.presshPa, 2) + "},";
+  s += "\"io\":{\"pir\":" + String(data.pir) + ",\"limit1\":" + String(data.limit1) + ",\"limit2\":" + String(data.limit2) + "},";
+  s += "\"audio\":{\"ok\":" + String(data.micOk ? 1 : 0) + ",\"rms\":" + String(data.rms, 6) + ",\"dbfs\":" + String(data.dbfs, 2) + "}";
+  s += "}";
+  return s;
+}
+
+// ===========================
+// SERIAL STATUS (co 5s)
+// ===========================
+void serialStatus() {
+  Serial.println("----- STATUS (5s) -----");
+  Serial.printf("WiFi: %s | IP: %s | RSSI: %d dBm\n",
+                (WiFi.status() == WL_CONNECTED) ? "OK" : "DISCONNECTED",
+                ipToString(WiFi.localIP()).c_str(),
+                WiFi.RSSI());
+
+  if (data.bmeOk) {
+    Serial.printf("BME280: T=%.2f C | RH=%.2f %% | P=%.2f hPa\n",
+                  data.tempC, data.humRH, data.presshPa);
+  } else {
+    Serial.println("BME280: NOT FOUND");
+  }
+
+  Serial.printf("PIR: %d | LIMIT1(pressed): %d | LIMIT2(pressed): %d\n",
+                data.pir, data.limit1, data.limit2);
+
+  if (data.micOk) {
+    Serial.printf("MIC(I2S): OK | RMS=%.6f | dBFS=%.2f\n", data.rms, data.dbfs);
+  } else {
+    Serial.println("MIC(I2S): NO DATA / ERROR");
+  }
+  Serial.println("-----------------------\n");
+  Serial.flush();
+}
+
+// ===========================
+// SETUP / LOOP
+// ===========================
+void setup() {
+  Serial.begin(115200);
+
+  // ESP32-S3 USB CDC czasem potrzebuje chwili
+  delay(1500);
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 3000) { delay(10); }
+
+  logLine("[BOOT] start");
+  Serial.printf("[BOOT] device=%s\n", DEVICE_ID);
+
+  logLine("[INIT] IO...");
+  initIO();
+  logLine("[INIT] I2S...");
+  initI2S();
+  logLine("[INIT] BME...");
+  data.bmeOk = initBME();
+  Serial.printf("[INIT] BME OK? %d\n", data.bmeOk ? 1 : 0);
+
+  logLine("[NET] WiFi...");
+  connectWiFi();
+
+  logLine("[NET] MQTT...");
+  mqtt.setBufferSize(1024);
+  connectMQTT();
+
+  // pierwsze odczyty
+  readIO();
+  readBME();
+  readAudioRMS();
+
+  uint32_t now = millis();
+  tBme = tIo = tAudio = tAll = tSerial = now;
+
+  serialStatus();
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) connectWiFi();
+  if (!mqtt.connected() && WiFi.status() == WL_CONNECTED) connectMQTT();
+  mqtt.loop();
+
+  uint32_t now = millis();
+
+  if (now - tIo >= PUB_IO_MS) {
+    tIo = now;
+    readIO();
+    data.seq++;
+    mqttPublish(TOPIC_IO, jsonIO(), false);
+  }
+
+  if (now - tBme >= PUB_BME_MS) {
+    tBme = now;
+    readBME();
+    data.seq++;
+    mqttPublish(TOPIC_BME, jsonBME(), false);
+  }
+
+  if (now - tAudio >= PUB_AUDIO_MS) {
+    tAudio = now;
+    readAudioRMS();
+    data.seq++;
+    mqttPublish(TOPIC_AUDIO, jsonAudio(), false);
+  }
+
+  if (now - tAll >= PUB_ALL_MS) {
+    tAll = now;
+    data.seq++;
+    mqttPublish(TOPIC_ALL, jsonAll(), false);
+  }
+
+  if (now - tSerial >= SERIAL_STATUS_MS) {
+    tSerial = now;
+    serialStatus();
+  }
+}

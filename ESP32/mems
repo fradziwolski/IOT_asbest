@@ -1,0 +1,93 @@
+#include <Arduino.h>
+#include "driver/i2s.h"
+
+#define I2S_PORT I2S_NUM_0
+
+// ===== PINY =====
+#define I2S_BCLK   D3
+#define I2S_WS     D1
+#define I2S_DOUT   D2
+// SEL fizycznie do GND – NIE UŻYWAMY GPIO
+
+// ===== PARAMETRY DETEKCJI =====
+#define SAMPLE_COUNT     200     // ile próbek na decyzję
+#define SOUND_THRESHOLD  500     // CZUŁOŚĆ (większa = mniej czułe)
+#define STABLE_COUNT     3       // stabilizacja decyzji
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n=== SPH0645 SOUND DETECTOR (SEL = GND) ===");
+
+  i2s_config_t i2s_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = 16000,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_I2S_MSB,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 4,
+    .dma_buf_len = 64,
+    .use_apll = false
+  };
+
+  i2s_pin_config_t pin_config = {
+    .bck_io_num = I2S_BCLK,
+    .ws_io_num = I2S_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = I2S_DOUT
+  };
+
+  i2s_driver_install(I2S_PORT, &i2s_config, 0, NULL);
+  i2s_set_pin(I2S_PORT, &pin_config);
+  i2s_zero_dma_buffer(I2S_PORT);
+
+  Serial.println("I2S READY");
+}
+
+void loop() {
+  static int32_t dc = 0;
+  static bool soundState = false;
+  static int stableCounter = 0;
+
+  int32_t sample;
+  size_t bytes_read;
+
+  uint32_t levelSum = 0;
+
+  // ===== zbieranie próbek =====
+  for (int i = 0; i < SAMPLE_COUNT; i++) {
+    i2s_read(I2S_PORT, &sample, sizeof(sample), &bytes_read, portMAX_DELAY);
+
+    int32_t v = sample >> 14;
+
+    // usuwanie offsetu DC (HPF)
+    dc = (dc * 999 + v) / 1000;
+    v -= dc;
+
+    levelSum += abs(v);
+  }
+
+  uint32_t level = levelSum / SAMPLE_COUNT;
+
+  // ===== decyzja =====
+  bool detected = level > SOUND_THRESHOLD;
+
+  if (detected != soundState) {
+    stableCounter++;
+    if (stableCounter >= STABLE_COUNT) {
+      soundState = detected;
+      stableCounter = 0;
+    }
+  } else {
+    stableCounter = 0;
+  }
+
+  // ===== output =====
+  Serial.print("LEVEL: ");
+  Serial.print(level);
+  Serial.print(" | STATE: ");
+  Serial.println(soundState ? "SOUND" : "SILENCE");
+
+  delay(100);
+}

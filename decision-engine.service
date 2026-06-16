@@ -1,0 +1,19 @@
+[Unit]
+Description=ASBEST Decision Engine - Kontekstowy Bandyta
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/projects/asbest
+Environment="PATH=/home/pi/projects/asbest/venv/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/home/pi/projects/asbest/venv/bin/python3 /home/pi/projects/asbest/decision_engine.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=decision-engine
+
+[Install]
+WantedBy=multi-user.target
